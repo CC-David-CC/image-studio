@@ -30,7 +30,9 @@ export function mount(host = {}) {
       </fieldset>
       <div class="pair"><label>Output size<select name="size"><option>512</option><option selected>768</option><option>1024</option></select></label>
       <label>Seed<input name="seed" type="number" min="0" max="2147483647" step="1" placeholder="Random"></label></div>
+      <p data-price>Checking GPU price…</p>
       <button class="generate" data-action="generate">Generate image</button>
+      <button type="button" data-action="resume" hidden>Check last request</button>
       <p role="status" aria-live="polite"></p>
     </aside><main>
       <div class="preview"><canvas width="768" height="768" hidden aria-label="Image preview"></canvas><span>Image preview</span></div>
@@ -43,7 +45,7 @@ export function mount(host = {}) {
   const status = find('[role=status]'), storage = host.storage, initialOwner = storage?.signedInSubject?.();
   const session = host.session?.(), events = new AbortController();
   const {signal} = events;
-  let source, result, busy = false;
+  let source, result, busy = false, compute, quote;
   const online = Boolean(initialOwner && storage?.accountFileContext);
   function live() {
     if (signal.aborted) throw new DOMException('Window closed', 'AbortError');
@@ -64,7 +66,10 @@ export function mount(host = {}) {
       canvas.width = shown.width; canvas.height = shown.height;
       canvas.getContext('2d').drawImage(shown, 0, 0);
     }
-    action('generate').disabled = busy || !online;
+    action('generate').disabled = busy || !quote?.canSubmit || Boolean(compute?.pending())
+      || (quote.available !== undefined && BigInt(quote.available) < BigInt(quote.price));
+    action('resume').hidden = !compute?.pending();
+    action('resume').disabled = busy;
     action('save').disabled = busy || !shown || !online;
     action('download').disabled = busy || !shown;
     action('open').disabled = busy || !online;
@@ -109,6 +114,30 @@ export function mount(host = {}) {
   }), {signal});
   action('clear').addEventListener('click',() => { source = null; layer.value = 'result'; refresh(); },{signal});
   layer.addEventListener('change',refresh,{signal});
+  async function updateQuote() {
+    try {
+      quote = await compute.quote();
+      find('[data-price]').textContent = compute.priceText(quote);
+    } catch {
+      quote = undefined;
+      if (!signal.aborted) find('[data-price]').textContent = 'GPU service is unavailable.';
+    }
+  }
+  const progress = message => { status.textContent = message; };
+  async function showResult(reply) {
+    live();
+    if (!Number.isInteger(reply.seed) || typeof reply.png !== 'string' || reply.png.length > 7*1024*1024) {
+      throw Error('Invalid render response.');
+    }
+    const bytes = Uint8Array.from(atob(reply.png),c=>c.charCodeAt(0));
+    const bitmap = await createImageBitmap(new Blob([bytes],{type:'image/png'}));
+    try { live(); } catch (error) { bitmap.close(); throw error; }
+    result?.close(); result = bitmap; layer.value = 'result';
+    status.textContent = 'Rendered with seed '+reply.seed+'.';
+  }
+  action('resume').addEventListener('click', run(async () => {
+    try { await showResult(await compute.resume(progress)); } finally { await updateQuote(); }
+  }), {signal});
   action('generate').addEventListener('click',run(async () => {
     const prompt = find('textarea').value.trim();
     if (!prompt) throw Error('Enter a prompt first.');
@@ -121,27 +150,9 @@ export function mount(host = {}) {
       if (png.size > maxReferenceBytes) throw Error('Reference is too large for editing.');
       encoded = await asBase64(png);
     }
-    const ctx = await context();
-    status.textContent = 'Rendering…';
-    const ticket = await ctx.files.request('image-render',{resource:'image-studio',prompt,seed,size:Number(find('[name=size]').value),reference:encoded});
-    live();
-    let reply;
-    while (true) {
-      live();
-      if (!ctx.valid()) throw Error('Your account session has ended.');
-      reply = await ctx.files.request('compute-status',{resource:'compute',job:ticket.job});
-      if (reply.state === 'done') break;
-      if (reply.state === 'failed') throw Error('Render failed.');
-      if (reply.state === 'uncertain') throw Error('Worker disconnected. Your job is awaiting confirmation.');
-      status.textContent = reply.state === 'queued' ? 'Queued…' : 'Rendering…';
-      await new Promise(resolve => setTimeout(resolve,1500));
-    }
-    live();
-    if (!ctx.valid() || reply.seed !== seed || typeof reply.png !== 'string' || reply.png.length > 7*1024*1024) throw Error('Invalid render response.');
-    const bytes = Uint8Array.from(atob(reply.png),c=>c.charCodeAt(0));
-    const bitmap = await createImageBitmap(new Blob([bytes],{type:'image/png'}));
-    try { live(); } catch (error) { bitmap.close(); throw error; }
-    result?.close(); result = bitmap; layer.value = 'result'; status.textContent = 'Rendered with seed '+seed+'.';
+    try {
+      await showResult(await compute.submit({prompt, seed, size:Number(find('[name=size]').value), reference:encoded}, progress));
+    } finally { await updateQuote(); }
   }),{signal});
   action('download').addEventListener('click',run(async()=>{
     const png = await blobOf(canvas); live();
@@ -160,7 +171,18 @@ export function mount(host = {}) {
     live(); if (!ctx.valid() || !/^[a-f0-9]{64}$/.test(saved?.sha256)) throw Error('Could not confirm the account save.');
     status.textContent = 'Saved '+path+'.';
   }),{signal});
-  if (!online) status.textContent = 'Open in a signed-in WebOS window to render or use account Files.';
+  if (!online || !host.compute) {
+    find('[data-price]').textContent = 'Sign in to WebOS to check the GPU price.';
+    if (!online) status.textContent = 'Open in a signed-in WebOS window to render or use account Files.';
+  } else {
+    void host.compute('image', signal).then(async client => {
+      compute = client;
+      await updateQuote();
+      if (!signal.aborted) refresh();
+    }).catch(() => {
+      if (!signal.aborted) find('[data-price]').textContent = 'GPU service is unavailable.';
+    });
+  }
   refresh();
   function dispose() {events.abort(); result?.close(); source = result = null; canvas.width = canvas.height = 1; element.remove();}
   return {element,dispose};
