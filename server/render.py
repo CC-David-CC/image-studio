@@ -53,7 +53,10 @@ def main():
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA unavailable")
     pipe = Flux2KleinPipeline.from_pretrained(snapshot, torch_dtype=torch.bfloat16, local_files_only=True)
-    pipe.enable_model_cpu_offload()
+    if os.environ.get("IMAGE_STUDIO_LOW_VRAM") == "1":
+        pipe.enable_sequential_cpu_offload()
+    else:
+        pipe.enable_model_cpu_offload()
     result = pipe(prompt=request["prompt"].strip(), width=request["size"], height=request["size"],
                   generator=torch.Generator("cpu").manual_seed(request["seed"]), num_inference_steps=4,
                   guidance_scale=1.0, **inputs).images[0]
