@@ -22,18 +22,19 @@ export function mount(host = {}) {
     <link rel="stylesheet" href="${new URL('./style.css', import.meta.url).href}">
     <div class="layout"><aside>
       <h2>Image Studio</h2>
-      <label>Prompt<textarea name="prompt" rows="4" maxlength="2000" placeholder="Describe an image or a change to your reference"></textarea></label>
+      <label>Prompt<textarea name="prompt" required aria-describedby="feedback" rows="4" maxlength="2000" placeholder="Describe an image or a change to your reference"></textarea></label>
       <fieldset><legend>Reference image</legend>
         <label class="upload">From device<input type="file" accept="image/png,image/jpeg,image/webp"></label>
         <button type="button" data-action="open">From Files</button>
         <button type="button" data-action="clear" disabled>Remove</button>
       </fieldset>
       <div class="pair"><label>Output size<select name="size"><option>512</option><option selected>768</option><option>1024</option></select></label>
-      <label>Seed<input name="seed" type="number" min="0" max="2147483647" step="1" placeholder="Random"></label></div>
-      <p data-price>Checking GPU price…</p>
-      <button class="generate" data-action="generate">Generate image</button>
+      <label>Seed<input name="seed" aria-describedby="feedback" type="number" min="0" max="2147483647" step="1" placeholder="Random"></label></div>
+      <p data-price id="price" role="status">Checking GPU price…</p>
+      <button class="generate" data-action="generate" disabled aria-describedby="price">Generate image</button>
+      <button type="button" data-action="refresh" disabled>Recheck service</button>
       <button type="button" data-action="resume" hidden>Check last request</button>
-      <p role="status" aria-live="polite"></p>
+      <p id="feedback" role="status" aria-live="polite"></p>
     </aside><main>
       <div class="preview"><canvas width="768" height="768" hidden aria-label="Image preview"></canvas><span>Image preview</span></div>
       <div class="actions"><select name="layer" aria-label="Preview layer" disabled><option value="result">Generated image</option><option value="source">Reference image</option></select>
@@ -42,7 +43,7 @@ export function mount(host = {}) {
   const find = selector => view.querySelector(selector);
   const action = name => find('[data-action="'+name+'"]');
   const canvas = find('canvas'), chooser = find('[type=file]'), layer = find('[name=layer]');
-  const status = find('[role=status]'), storage = host.storage, initialOwner = storage?.signedInSubject?.();
+  const status = find('#feedback'), storage = host.storage, initialOwner = storage?.signedInSubject?.();
   const session = host.session?.(), events = new AbortController();
   const {signal} = events;
   let source, result, busy = false, compute, quote;
@@ -66,6 +67,7 @@ export function mount(host = {}) {
       canvas.width = shown.width; canvas.height = shown.height;
       canvas.getContext('2d').drawImage(shown, 0, 0);
     }
+    action('refresh').disabled = busy || !online || !host.compute;
     action('generate').disabled = busy || !quote?.canSubmit || Boolean(compute?.pending())
       || (quote.available !== undefined && BigInt(quote.available) < BigInt(quote.price));
     action('resume').hidden = !compute?.pending();
@@ -115,14 +117,28 @@ export function mount(host = {}) {
   action('clear').addEventListener('click',() => { source = null; layer.value = 'result'; refresh(); },{signal});
   layer.addEventListener('change',refresh,{signal});
   async function updateQuote() {
+    quote = undefined;
+    if (signal.aborted) return;
+    const price = find('[data-price]');
     try {
-      quote = await compute.quote();
-      find('[data-price]').textContent = compute.priceText(quote);
+      live();
+      compute ??= await host.compute('image', signal);
+      live();
+      const next = await compute.quote();
+      live();
+      price.textContent = compute.priceText(next);
+      quote = next;
     } catch {
-      quote = undefined;
-      if (!signal.aborted) find('[data-price]').textContent = 'GPU service is unavailable.';
+      if (signal.aborted) return;
+      price.textContent = 'GPU service is unavailable. Recheck the service to try again.';
+      live();
     }
   }
+  const recheck = run(async () => {
+    find('[data-price]').textContent = 'Checking GPU price…';
+    await updateQuote();
+  });
+  action('refresh').addEventListener('click', recheck, {signal});
   const progress = message => { status.textContent = message; };
   async function showResult(reply) {
     live();
@@ -136,14 +152,22 @@ export function mount(host = {}) {
     status.textContent = 'Rendered with seed '+reply.seed+'.';
   }
   action('resume').addEventListener('click', run(async () => {
+    progress('Checking last request…');
     try { await showResult(await compute.resume(progress)); } finally { await updateQuote(); }
   }), {signal});
   action('generate').addEventListener('click',run(async () => {
     const prompt = find('textarea').value.trim();
-    if (!prompt) throw Error('Enter a prompt first.');
+    if (!prompt) {
+      find('textarea').focus();
+      throw Error('Enter a prompt first.');
+    }
     const seedInput = find('[name=seed]');
-    if (!seedInput.validity.valid) throw Error('Use a whole-number seed between 0 and 2147483647.');
+    if (!seedInput.validity.valid) {
+      seedInput.focus();
+      throw Error('Use a whole-number seed between 0 and 2147483647.');
+    }
     const seed = seedInput.value === '' ? crypto.getRandomValues(new Uint32Array(1))[0] >>> 1 : Number(seedInput.value);
+    const size = Number(find('[name=size]').value);
     let encoded = null;
     if (source) {
       const png = await blobOf(source);
@@ -151,7 +175,9 @@ export function mount(host = {}) {
       encoded = await asBase64(png);
     }
     try {
-      await showResult(await compute.submit({prompt, seed, size:Number(find('[name=size]').value), reference:encoded}, progress));
+      live();
+      progress('Submitting…');
+      await showResult(await compute.submit({prompt, seed, size, reference:encoded}, progress));
     } finally { await updateQuote(); }
   }),{signal});
   action('download').addEventListener('click',run(async()=>{
@@ -172,17 +198,11 @@ export function mount(host = {}) {
     status.textContent = 'Saved '+path+'.';
   }),{signal});
   if (!online || !host.compute) {
-    find('[data-price]').textContent = 'Sign in to WebOS to check the GPU price.';
-    if (!online) status.textContent = 'Open in a signed-in WebOS window to render or use account Files.';
-  } else {
-    void host.compute('image', signal).then(async client => {
-      compute = client;
-      await updateQuote();
-      if (!signal.aborted) refresh();
-    }).catch(() => {
-      if (!signal.aborted) find('[data-price]').textContent = 'GPU service is unavailable.';
-    });
-  }
+    action('refresh').hidden = true;
+    find('[data-price]').textContent = online ? 'GPU service is unavailable in this window.'
+      : 'Sign in to WebOS to check the price and generate images.';
+    if (!online) status.textContent = 'You can still preview a reference from your device and download a PNG.';
+  } else void recheck();
   refresh();
   function dispose() {events.abort(); result?.close(); source = result = null; canvas.width = canvas.height = 1; element.remove();}
   return {element,dispose};
